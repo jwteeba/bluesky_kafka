@@ -11,7 +11,7 @@ Get live post stream from bluesky and materialize into ClickHouse and OpenSearch
 | ClickHouse | Stores posts for analytical queries |
 | OpenSearch | Indexes posts for text search |
 | Actuator | Exposes application health and metrics |
-| Dashboard | Displays live posts, activity and pipeline health |
+| Vaadin Dashboard | Displays live posts, activity and pipeline health |
 
 # TODO: 
 - Full doc under construction

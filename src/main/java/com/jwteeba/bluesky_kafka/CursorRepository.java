@@ -5,6 +5,8 @@ import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
+import java.nio.file.attribute.FileTime;
+import java.time.Instant;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Repository;
 
@@ -14,6 +16,16 @@ public class CursorRepository {
 
     public CursorRepository(@Value("${stream.checkpoint}") String path) {
         this.path = Path.of(path).toAbsolutePath();
+    }
+
+    public long checkpointAgeSeconds() {
+        try {
+            if (!Files.exists(path)) return -1;
+            FileTime modified = Files.getLastModifiedTime(path);
+            return (Instant.now().toEpochMilli() - modified.toMillis()) / 1000;
+        } catch (IOException e) {
+            return -1;
+        }
     }
 
     public long load() throws IOException {

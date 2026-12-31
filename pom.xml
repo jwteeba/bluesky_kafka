@@ -12,7 +12,7 @@
   <artifactId>streaming</artifactId>
   <version>1.0.0</version>
   <properties>
-    <java.version>25</java.version>
+    <java.version>21</java.version>
     <vaadin.version>24.7.3</vaadin.version>
   </properties>
   <dependencyManagement>
@@ -59,4 +59,26 @@
       </plugin>
     </plugins>
   </build>
+  <profiles>
+    <profile>
+      <id>production</id>
+      <build>
+        <plugins>
+          <plugin>
+            <groupId>com.vaadin</groupId>
+            <artifactId>vaadin-maven-plugin</artifactId>
+            <version>${vaadin.version}</version>
+            <executions>
+              <execution>
+                <goals>
+                  <goal>prepare-frontend</goal>
+                  <goal>build-frontend</goal>
+                </goals>
+              </execution>
+            </executions>
+          </plugin>
+        </plugins>
+      </build>
+    </profile>
+  </profiles>
 </project>

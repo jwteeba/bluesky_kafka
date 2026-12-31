@@ -1,6 +1,7 @@
 package com.jwteeba.bluesky_kafka;
 
 import com.fasterxml.jackson.databind.*;
+import io.micrometer.core.instrument.MeterRegistry;
 import java.util.*;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.ResponseEntity;
@@ -10,23 +11,56 @@ import org.springframework.web.bind.annotation.*;
 public class DashboardController {
     private final HttpSinkClient http;
     private final ObjectMapper json;
+    private final MetricsService metrics;
+    private final CursorRepository cursors;
+    private final MeterRegistry registry;
     private final String url;
     private final boolean enabled;
 
-    public DashboardController(HttpSinkClient http, ObjectMapper json, @Value("${stream.opensearch}") String url,
-            @Value("${stream.analytics}") boolean enabled) {
+    public DashboardController(HttpSinkClient http, ObjectMapper json, MetricsService metrics,
+            CursorRepository cursors, MeterRegistry registry,
+            @Value("${stream.opensearch}") String url, @Value("${stream.analytics}") boolean enabled) {
         this.http = http;
         this.json = json;
+        this.metrics = metrics;
+        this.cursors = cursors;
+        this.registry = registry;
         this.url = url;
         this.enabled = enabled;
     }
 
+    @GetMapping("/api/metrics")
+    public ResponseEntity<JsonNode> metrics() {
+        MetricsService.Snapshot s = metrics.snapshot();
+        long chLag = consumerLag("bluesky-clickhouse");
+        long osLag = consumerLag("bluesky-opensearch");
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("receivedPerSec", String.format("%.1f", s.receivedPerSec()));
+        m.put("deliveredPerSec", String.format("%.1f", s.deliveredPerSec()));
+        m.put("meanDeliveryMs", String.format("%.1f ms", s.meanDeliveryMs()));
+        m.put("checkpointAge", cursors.checkpointAgeSeconds() < 0 ? "n/a" : cursors.checkpointAgeSeconds() + "s");
+        m.put("reconnects", s.reconnects());
+        m.put("failures", s.failures());
+        m.put("duplicates", s.duplicates());
+        m.put("clickhouseLag", chLag < 0 ? "n/a" : chLag);
+        m.put("opensearchLag", osLag < 0 ? "n/a" : osLag);
+        return ResponseEntity.ok(json.valueToTree(m));
+    }
+
+    private long consumerLag(String groupId) {
+        return registry.getMeters().stream()
+                .filter(m -> m.getId().getName().equals("kafka.consumer.fetch.manager.records.lag")
+                        && groupId.equals(m.getId().getTag("spring.id")))
+                .mapToLong(m -> (long) m.measure().iterator().next().getValue())
+                .sum();
+    }
+
     @GetMapping("/api/posts")
-    public ResponseEntity<?> posts(@RequestParam(defaultValue = "") String q) throws Exception {
+    public ResponseEntity<JsonNode> posts(@RequestParam(defaultValue = "") String q) throws Exception {
         if (!enabled)
-            return ResponseEntity.status(503).body(Map.of("error", "Enable analytics to view posts"));
+            return ResponseEntity.status(503).body(json.valueToTree(Map.of("error", "Enable analytics to view posts")));
         if (q.length() > 500)
-            return ResponseEntity.badRequest().body(Map.of("error", "Query too long"));
+            return ResponseEntity.badRequest().body(json.valueToTree(Map.of("error", "Query too long")));
         Object match = q.isBlank() ? Map.of("match_all", Map.of()) : Map.of("match", Map.of("text", q));
         Object query = Map.of("bool",
                 Map.of("must", List.of(match), "filter", List.of(Map.of("term", Map.of("deleted", false)))));
@@ -38,7 +72,7 @@ public class DashboardController {
         var response = http.send("POST", url + "/bluesky-posts/_search", "application/json",
                 json.writeValueAsString(body));
         if (response.statusCode() == 404)
-            return ResponseEntity.status(503).body(Map.of("error", "Waiting for the search index"));
+            return ResponseEntity.status(503).body(json.valueToTree(Map.of("error", "Waiting for the search index")));
         return ResponseEntity.ok(json.readTree(HttpSinkClient.requireSuccess(response)));
     }
 }

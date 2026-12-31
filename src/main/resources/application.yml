@@ -1,0 +1,42 @@
+spring:
+  application:
+    name: bluesky-stream
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP:localhost:19092}
+    producer:
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.apache.kafka.common.serialization.StringSerializer
+      acks: all
+      properties:
+        enable.idempotence: true
+        max.in.flight.requests.per.connection: 5
+        delivery.timeout.ms: 30000
+        request.timeout.ms: 10000
+        max.block.ms: 10000
+    consumer:
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      enable-auto-commit: false
+      auto-offset-reset: earliest
+      max-poll-records: 500
+    listener:
+      type: batch
+      ack-mode: batch
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics,prometheus
+  endpoint:
+    health:
+      show-details: always
+stream:
+  endpoint: ${JETSTREAM_ENDPOINT:wss://jetstream.us-east.bsky.network/xrpc/network.bsky.jetstream.subscribeEvents}
+  checkpoint: ${CURSOR_FILE:./data/cursor}
+  topic: ${POST_TOPIC:bluesky.posts}
+  max-in-flight: ${MAX_IN_FLIGHT:256}
+  analytics: ${ANALYTICS_ENABLED:false}
+  clickhouse: ${CLICKHOUSE_URL:http://localhost:8123}
+  clickhouse-user: ${CLICKHOUSE_USER:bluesky}
+  clickhouse-password: ${CLICKHOUSE_PASSWORD:bluesky-local}
+  opensearch: ${OPENSEARCH_URL:http://localhost:9200}

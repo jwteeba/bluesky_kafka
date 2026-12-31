@@ -31,6 +31,8 @@ public class DashboardView extends VerticalLayout {
 
     private static final DateTimeFormatter FMT = DateTimeFormatter.ofPattern("HH:mm:ss")
             .withZone(ZoneId.systemDefault());
+    private static final DateTimeFormatter STATUS_FMT = DateTimeFormatter.ofPattern("MMM dd, yyyy HH:mm:ss z")
+            .withZone(ZoneId.systemDefault());
 
     private final DashboardController api;
     private final ObjectMapper json;
@@ -129,7 +131,7 @@ public class DashboardView extends VerticalLayout {
             renderMetrics();
             renderChart(data.path("aggregations").path("activity").path("buckets"));
             renderPosts(data.path("hits").path("hits"));
-            status.setText("Live · refreshed " + FMT.format(Instant.now()));
+            status.setText("Live · refreshed " + STATUS_FMT.format(Instant.now()));
         } catch (Exception ex) {
             status.setText(ex.getMessage());
         } finally {

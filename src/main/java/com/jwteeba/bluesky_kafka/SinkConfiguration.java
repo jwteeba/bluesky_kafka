@@ -1,7 +1,7 @@
 package com.jwteeba.bluesky_kafka;
 
-import org.apache.kafka.clients.consumer.ConsumerRecord;
-import org.springframework.context.annotation.*;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
 import org.springframework.kafka.listener.DefaultErrorHandler;
 import org.springframework.util.backoff.FixedBackOff;
 

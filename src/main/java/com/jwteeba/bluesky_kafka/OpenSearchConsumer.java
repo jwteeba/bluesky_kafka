@@ -1,11 +1,15 @@
 package com.jwteeba.bluesky_kafka;
 
-import com.fasterxml.jackson.databind.*;
-import java.util.*;
+import java.util.List;
+import java.util.Map;
+
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.kafka.annotation.KafkaListener;
 import org.springframework.stereotype.Component;
+
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 @Component
 @ConditionalOnProperty(name = "stream.analytics", havingValue = "true")
@@ -45,7 +49,7 @@ public class OpenSearchConsumer {
             bulk.append(json.writeValueAsString(Map.of("index", Map.of("_index", "bluesky-posts", "_id", p.uri(),
                     "version", p.cursor(), "version_type", "external_gte")))).append('\n');
             var doc = json.valueToTree(p);
-            var object = (com.fasterxml.jackson.databind.node.ObjectNode) doc;
+            var object = (tools.jackson.databind.node.ObjectNode) doc;
             object.put("deleted", p.operation().equals("delete"));
             bulk.append(json.writeValueAsString(object)).append('\n');
         }

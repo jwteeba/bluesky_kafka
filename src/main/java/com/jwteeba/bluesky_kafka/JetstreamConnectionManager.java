@@ -1,22 +1,28 @@
 package com.jwteeba.bluesky_kafka;
 
 import java.net.URI;
-import java.net.http.*;
+import java.net.http.HttpClient;
+import java.net.http.WebSocket;
+import java.net.http.WebSocketHandshakeException;
 import java.time.Duration;
-import java.util.concurrent.*;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import org.slf4j.*;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.boot.actuate.health.*;
 import org.springframework.context.SmartLifecycle;
 import org.springframework.stereotype.Component;
 
 @Component
-public class JetstreamConnectionManager implements SmartLifecycle, HealthIndicator {
+public class JetstreamConnectionManager implements SmartLifecycle {
     private static final Logger log = LoggerFactory.getLogger(JetstreamConnectionManager.class);
     private final JetstreamEventHandler handler;
     private final KafkaPublisher publisher;
-    private final CursorRepository cursors;
+    private final CursorMonitor monitor;
     private final MetricsService metrics;
     private final String endpoint;
     private final HttpClient client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(15)).build();
@@ -26,10 +32,10 @@ public class JetstreamConnectionManager implements SmartLifecycle, HealthIndicat
     private Thread worker;
 
     public JetstreamConnectionManager(JetstreamEventHandler handler, KafkaPublisher publisher,
-            CursorRepository cursors, MetricsService metrics, @Value("${stream.endpoint}") String endpoint) {
+            CursorMonitor monitor, MetricsService metrics, @Value("${stream.endpoint}") String endpoint) {
         this.handler = handler;
         this.publisher = publisher;
-        this.cursors = cursors;
+        this.monitor = monitor;
         this.metrics = metrics;
         this.endpoint = endpoint;
     }
@@ -44,9 +50,11 @@ public class JetstreamConnectionManager implements SmartLifecycle, HealthIndicat
         int delay = 1;
         while (running.get()) {
             CompletableFuture<Void> closed = new CompletableFuture<>();
+            long cursor = 0;
             try {
-                long cursor = cursors.load();
-                publisher.begin(cursor);
+                Checkpoint checkpoint = publisher.begin();
+                cursor = checkpoint.cursor();
+                monitor.onResume(checkpoint);
                 String url = endpoint + "?collections=app.bsky.feed.post&kinds=commit"
                         + (cursor == 0 ? "" : "&cursor=" + cursor);
                 WebSocket.Listener listener = new WebSocket.Listener() {
@@ -59,26 +67,27 @@ public class JetstreamConnectionManager implements SmartLifecycle, HealthIndicat
 
                     @Override
                     public CompletionStage<?> onText(WebSocket ws, CharSequence data, boolean last) {
+                        long observed = 0;
                         try {
                             if (frame.length() + data.length() > 2_000_000)
                                 throw new IllegalArgumentException("Frame too large");
                             frame.append(data);
                             if (last) {
                                 PostEvent event = handler.parse(frame.toString());
+                                observed = event.cursor();
                                 frame.setLength(0);
-                                // The resume cursor is inclusive.
-                                if (event.cursor() > cursor) {
-                                    metrics.received();
-                                    publisher.publish(event).whenComplete((v, error) -> {
-                                        if (error != null) {
-                                            closed.completeExceptionally(error);
-                                            ws.abort();
-                                        }
-                                    });
-                                }
+                                metrics.received();
+                                publisher.publish(event).whenComplete((v, error) -> {
+                                    if (error != null) {
+                                        closed.completeExceptionally(error);
+                                        ws.abort();
+                                    }
+                                });
                             }
                             ws.request(1);
                         } catch (Exception e) {
+                            if (e instanceof KafkaPublisher.CursorRegressionException)
+                                monitor.cursorRegression(observed);
                             closed.completeExceptionally(e);
                             ws.abort();
                         }
@@ -106,6 +115,12 @@ public class JetstreamConnectionManager implements SmartLifecycle, HealthIndicat
                 closed.get();
                 delay = 1;
             } catch (Exception e) {
+                for (Throwable cause = e; cause != null; cause = cause.getCause()) {
+                    if (cause instanceof WebSocketHandshakeException handshake &&
+                            (handshake.getResponse().statusCode() == 400
+                                    || handshake.getResponse().statusCode() == 410))
+                        monitor.resumeRejected(cursor);
+                }
                 if (running.get()) {
                     metrics.failure();
                     log.warn("Jetstream session ended: {}", e.toString());
@@ -118,7 +133,8 @@ public class JetstreamConnectionManager implements SmartLifecycle, HealthIndicat
                 socket = null;
                 try {
                     publisher.finish();
-                } catch (Exception e) {
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
                     log.error("Checkpoint flush failed", e);
                 }
             }
@@ -152,8 +168,7 @@ public class JetstreamConnectionManager implements SmartLifecycle, HealthIndicat
         return running.get();
     }
 
-    @Override
-    public Health health() {
-        return connected ? Health.up().build() : Health.down().withDetail("jetstream", "disconnected").build();
+    public boolean isConnected() {
+        return connected;
     }
 }

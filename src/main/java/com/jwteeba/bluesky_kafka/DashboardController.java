@@ -1,11 +1,18 @@
 package com.jwteeba.bluesky_kafka;
 
-import com.fasterxml.jackson.databind.*;
-import io.micrometer.core.instrument.MeterRegistry;
-import java.util.*;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.ResponseEntity;
-import org.springframework.web.bind.annotation.*;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.RestController;
+
+import io.micrometer.core.instrument.MeterRegistry;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 @RestController
 public class DashboardController {
@@ -35,9 +42,9 @@ public class DashboardController {
         long chLag = consumerLag("bluesky-clickhouse");
         long osLag = consumerLag("bluesky-opensearch");
         Map<String, Object> m = new LinkedHashMap<>();
-        m.put("receivedPerSec", String.format("%.1f", s.receivedPerSec()));
-        m.put("deliveredPerSec", String.format("%.1f", s.deliveredPerSec()));
-        m.put("meanDeliveryMs", String.format("%.1f ms", s.meanDeliveryMs()));
+        m.put("receivedPerSec", String.format("%.1f", s.receivedPerSecond()));
+        m.put("deliveredPerSec", String.format("%.1f", s.deliveredPerSecond()));
+        m.put("meanDeliveryMs", String.format("%.1f ms", s.meanDeliveryMillis()));
         m.put("checkpointAge", cursors.checkpointAgeSeconds() < 0 ? "n/a" : cursors.checkpointAgeSeconds() + "s");
         m.put("reconnects", s.reconnects());
         m.put("failures", s.failures());

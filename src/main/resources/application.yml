@@ -19,6 +19,8 @@ spring:
       enable-auto-commit: false
       auto-offset-reset: earliest
       max-poll-records: 500
+      properties:
+        isolation.level: read_committed
     listener:
       type: batch
       ack-mode: batch
@@ -35,6 +37,8 @@ stream:
   checkpoint: ${CURSOR_FILE:./data/cursor}
   topic: ${POST_TOPIC:bluesky.posts}
   max-in-flight: ${MAX_IN_FLIGHT:256}
+  transaction-prefix: ${TRANSACTION_PREFIX:bluesky-jetstream-}
+  gap-threshold: ${GAP_THRESHOLD:PT5M}
   analytics: ${ANALYTICS_ENABLED:false}
   clickhouse: ${CLICKHOUSE_URL:http://localhost:8123}
   clickhouse-user: ${CLICKHOUSE_USER:bluesky}

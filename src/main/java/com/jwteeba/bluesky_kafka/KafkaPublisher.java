@@ -1,128 +1,167 @@
 package com.jwteeba.bluesky_kafka;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.stereotype.Service;
+
+import jakarta.annotation.PostConstruct;
+import jakarta.annotation.PreDestroy;
 
 @Service
 public class KafkaPublisher {
-    private static class Entry {
-        final long cursor;
-        boolean done, ok;
-
-        Entry(long cursor) {
-            this.cursor = cursor;
-        }
+    private record Submission(PostEvent event, long started, CompletableFuture<Void> result) {
     }
 
-    private final KafkaTemplate<String, String> kafka;
-    private final ObjectMapper json;
-    private final CursorRepository cursors;
+    private final BatchWriter writer;
     private final MetricsService metrics;
-    private final String topic;
     private final int capacity;
-    private final ArrayDeque<Entry> pending = new ArrayDeque<>();
-    private boolean failed;
-    private long acknowledged, saved, lastAccepted, lastSaveTime;
+    private final ArrayDeque<Submission> queue = new ArrayDeque<>();
+    private final Map<Long, CompletableFuture<Void>> pendingResults = new HashMap<>();
+    private Checkpoint committed = Checkpoint.empty();
+    private long lastAccepted;
+    private int outstanding;
+    private boolean failed, stopping;
+    private Thread worker;
 
-    public KafkaPublisher(KafkaTemplate<String, String> kafka, ObjectMapper json, CursorRepository cursors,
-            MetricsService metrics, @Value("${stream.topic}") String topic,
-            @Value("${stream.max-in-flight}") int capacity) {
+    public KafkaPublisher(BatchWriter writer, MetricsService metrics, @Value("${stream.max-in-flight}") int capacity) {
         if (capacity < 1)
             throw new IllegalArgumentException("max-in-flight must be positive");
-        this.kafka = kafka;
-        this.json = json;
-        this.cursors = cursors;
+        this.writer = writer;
         this.metrics = metrics;
-        this.topic = topic;
         this.capacity = capacity;
     }
 
-    public synchronized void begin(long cursor) {
-        if (!pending.isEmpty())
-            throw new IllegalStateException("Previous session still pending");
-        acknowledged = saved = lastAccepted = cursor;
-        failed = false;
-        lastSaveTime = System.nanoTime();
+    @PostConstruct
+    public synchronized void start() {
+        if (worker == null)
+            worker = Thread.startVirtualThread(this::run);
     }
 
-    public synchronized CompletableFuture<Void> publish(PostEvent event) throws Exception {
-        while (pending.size() >= capacity && !failed)
+    public synchronized Checkpoint begin() throws Exception {
+        if (outstanding != 0 || stopping)
+            throw new IllegalStateException("Publisher is not idle");
+        committed = writer.recover();
+        lastAccepted = committed.cursor();
+        failed = false;
+        metrics.checkpoint(committed);
+        return committed;
+    }
+
+    public synchronized CompletableFuture<Void> publish(PostEvent event) throws InterruptedException {
+        while (outstanding >= capacity && !failed && !stopping)
             wait();
-        if (failed)
-            throw new IllegalStateException("Publisher session failed");
-        if (event.cursor() <= lastAccepted)
-            throw new IllegalArgumentException("Non-increasing cursor");
-        String value = json.writeValueAsString(event);
-        Entry entry = new Entry(event.cursor());
-        pending.add(entry);
-        lastAccepted = event.cursor();
-        long started = System.nanoTime();
-        CompletableFuture<Void> result = new CompletableFuture<>();
-        try {
-            kafka.send(topic, event.uri(), value).whenComplete((metadata, error) -> {
-                synchronized (KafkaPublisher.this) {
-                    entry.done = true;
-                    entry.ok = error == null;
-                    if (error != null) {
-                        failed = true;
-                        metrics.failure();
-                    } else
-                        metrics.delivered(System.nanoTime() - started);
-                    try {
-                        advance(false);
-                        if (error == null && !failed)
-                            result.complete(null);
-                        else
-                            result.completeExceptionally(
-                                    error != null ? error : new IllegalStateException("Session failed"));
-                    } catch (Exception e) {
-                        failed = true;
-                        result.completeExceptionally(e);
-                    } finally {
-                        KafkaPublisher.this.notifyAll();
-                    }
-                }
-            });
-        } catch (Exception e) {
-            entry.done = true;
-            entry.ok = false;
-            failed = true;
-            advance(false);
-            notifyAll();
-            throw e;
+        if (failed || stopping)
+            throw new IllegalStateException("Publisher unavailable");
+        // The resume position is inclusive. Repeated cursors are already committed or
+        // queued.
+        if (event.cursor() <= committed.cursor()) {
+            metrics.duplicate();
+            return CompletableFuture.completedFuture(null);
         }
+        if (pendingResults.containsKey(event.cursor())) {
+            metrics.duplicate();
+            return pendingResults.get(event.cursor());
+        }
+        if (event.cursor() < lastAccepted)
+            throw new CursorRegressionException();
+        lastAccepted = event.cursor();
+        var result = new CompletableFuture<Void>();
+        pendingResults.put(event.cursor(), result);
+        queue.add(new Submission(event, System.nanoTime(), result));
+        outstanding++;
+        notifyAll();
         return result;
     }
 
-    // Only the contiguous acknowledged prefix is eligible for a checkpoint.
-    private void advance(boolean flush) throws Exception {
-        while (!pending.isEmpty() && pending.peek().done) {
-            Entry head = pending.remove();
-            if (!head.ok)
-                failed = true;
-            if (!failed)
-                acknowledged = head.cursor;
-        }
-        long now = System.nanoTime();
-        if (acknowledged > saved && (flush || now - lastSaveTime >= 1_000_000_000L)) {
+    private void run() {
+        while (true) {
+            List<Submission> batch = new ArrayList<>();
+            synchronized (this) {
+                try {
+                    while (queue.isEmpty() && !stopping)
+                        wait();
+                    if (queue.isEmpty() && stopping)
+                        return;
+                    batch.add(queue.remove());
+                    long until = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(25);
+                    while (batch.size() < Math.min(capacity, 100)) {
+                        while (!queue.isEmpty() && batch.size() < Math.min(capacity, 100))
+                            batch.add(queue.remove());
+                        long remaining = until - System.nanoTime();
+                        if (remaining <= 0 || stopping || batch.size() >= Math.min(capacity, 100))
+                            break;
+                        TimeUnit.NANOSECONDS.timedWait(this, remaining);
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException(e);
+                }
+            }
+            Throwable error = null;
+            Checkpoint next = Checkpoint.of(batch.getLast().event());
             try {
-                cursors.save(acknowledged);
-                saved = acknowledged;
-                lastSaveTime = now;
+                writer.write(batch.stream().map(Submission::event).toList(), next);
             } catch (Exception e) {
-                failed = true;
-                throw e;
+                error = e;
+            }
+            synchronized (this) {
+                if (error == null) {
+                    committed = next;
+                    metrics.checkpoint(next);
+                    for (var s : batch)
+                        metrics.delivered(System.nanoTime() - s.started());
+                } else {
+                    failed = true;
+                    metrics.failure();
+                    while (!queue.isEmpty())
+                        batch.add(queue.remove());
+                }
+                outstanding -= batch.size();
+                for (var s : batch)
+                    pendingResults.remove(s.event().cursor());
+                notifyAll();
+            }
+            for (var s : batch) {
+                if (error == null)
+                    s.result().complete(null);
+                else
+                    s.result().completeExceptionally(error);
             }
         }
     }
 
-    public synchronized void finish() throws Exception {
-        while (!pending.isEmpty())
+    public static class CursorRegressionException extends IllegalArgumentException {
+        public CursorRegressionException() {
+            super("Cursor moved backwards");
+        }
+    }
+
+    public synchronized void finish() throws InterruptedException {
+        while (outstanding != 0)
             wait();
-        advance(true);
+    }
+
+    @PreDestroy
+    public void stop() {
+        Thread t;
+        synchronized (this) {
+            stopping = true;
+            notifyAll();
+            t = worker;
+        }
+        if (t != null) {
+            try {
+                t.join(35000);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
     }
 }

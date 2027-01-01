@@ -1,8 +1,9 @@
 package com.jwteeba.bluesky_kafka;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.stereotype.Component;
+
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 @Component
 public class JetstreamEventHandler {
@@ -15,12 +16,12 @@ public class JetstreamEventHandler {
     public PostEvent parse(String frame) throws Exception {
         JsonNode root = json.readTree(frame);
         JsonNode p = root.path("payload");
-        if (!p.path("$type").asText().equals("network.bsky.jetstream.subscribeEvents#commit"))
+        if (!p.path("$type").asString().equals("network.bsky.jetstream.subscribeEvents#commit"))
             throw new IllegalArgumentException("Unexpected Jetstream event type");
-        if (!p.path("collection").asText().equals("app.bsky.feed.post"))
+        if (!p.path("collection").asString().equals("app.bsky.feed.post"))
             throw new IllegalArgumentException("Unexpected collection");
-        String did = p.path("did").asText(), rkey = p.path("rkey").asText();
-        String op = p.path("operation").asText();
+        String did = p.path("did").asString(), rkey = p.path("rkey").asString();
+        String op = p.path("operation").asString();
         if (did.isBlank() || rkey.isBlank() || !(op.equals("create") || op.equals("update") || op.equals("delete")))
             throw new IllegalArgumentException("Invalid post identity or operation");
         // Use the server's resumable cursor when present; seq is the v2 fallback.
@@ -30,11 +31,11 @@ public class JetstreamEventHandler {
         JsonNode record = p.path("record");
         if (!op.equals("delete") && !record.isObject())
             throw new IllegalArgumentException("Missing post record");
-        String time = p.path("time").asText();
+        String time = p.path("time").asString();
         if (time.isBlank())
             throw new IllegalArgumentException("Missing event time");
         return new PostEvent("at://" + did + "/app.bsky.feed.post/" + rkey, did, rkey, op,
-                cursor.longValue(), time, p.path("cid").asText(""), record.path("text").asText(""),
+                cursor.longValue(), time, p.path("cid").asString(""), record.path("text").asString(""),
                 record.isMissingNode() ? null : record);
     }
 }

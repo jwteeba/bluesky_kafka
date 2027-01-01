@@ -1,26 +1,47 @@
 package com.jwteeba.bluesky_kafka;
 
-import io.micrometer.core.instrument.*;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
+
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.Gauge;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Timer;
+import jakarta.annotation.PostConstruct;
 
 @Service
 public class MetricsService {
+    public record Snapshot(long received, long delivered, long duplicates, long failures, long reconnects,
+            double receivedPerSecond, double deliveredPerSecond, double meanDeliveryMillis,
+            Checkpoint checkpoint) {
+    }
+
     private final Counter received, delivered, failures, reconnects, duplicates;
     private final Timer latency;
-    private final AtomicLong lastReceivedTime = new AtomicLong(System.currentTimeMillis());
-    private final AtomicLong lastDeliveredTime = new AtomicLong(System.currentTimeMillis());
+    private final AtomicReference<Checkpoint> checkpoint = new AtomicReference<>(Checkpoint.empty());
     private volatile double receivedRate, deliveredRate;
-    private volatile long prevReceived, prevDelivered;
+    private double previousReceived, previousDelivered;
+    private long previousTime = System.nanoTime();
+
+    private final MeterRegistry registry;
 
     public MetricsService(MeterRegistry registry) {
+        this.registry = registry;
         received = registry.counter("bluesky.events.received");
         delivered = registry.counter("bluesky.kafka.delivered");
         failures = registry.counter("bluesky.ingestion.failures");
         reconnects = registry.counter("bluesky.jetstream.reconnects");
         duplicates = registry.counter("bluesky.events.duplicates");
         latency = registry.timer("bluesky.kafka.delivery");
+    }
+
+    @PostConstruct
+    public void registerGauges() {
+        Gauge.builder("bluesky.events.rate", this, m -> m.receivedRate).register(registry);
+        Gauge.builder("bluesky.kafka.delivery.rate", this, m -> m.deliveredRate).register(registry);
     }
 
     public void received() {
@@ -44,23 +65,26 @@ public class MetricsService {
         duplicates.increment();
     }
 
-    public record Snapshot(double receivedPerSec, double deliveredPerSec, double meanDeliveryMs,
-            long failures, long reconnects, long duplicates) {}
+    public void checkpoint(Checkpoint value) {
+        checkpoint.set(value);
+    }
 
-    public synchronized Snapshot snapshot() {
-        long now = System.currentTimeMillis();
-        long curReceived = (long) received.count();
-        long curDelivered = (long) delivered.count();
-        long elapsedMs = now - lastReceivedTime.get();
-        if (elapsedMs >= 1000) {
-            receivedRate = 1000.0 * (curReceived - prevReceived) / elapsedMs;
-            deliveredRate = 1000.0 * (curDelivered - prevDelivered) / elapsedMs;
-            prevReceived = curReceived;
-            prevDelivered = curDelivered;
-            lastReceivedTime.set(now);
-        }
-        double meanMs = latency.count() == 0 ? 0 : latency.mean(TimeUnit.MILLISECONDS);
-        return new Snapshot(receivedRate, deliveredRate, meanMs,
-                (long) failures.count(), (long) reconnects.count(), (long) duplicates.count());
+    @Scheduled(initialDelay = 5000, fixedDelay = 5000)
+    public synchronized void sampleRates() {
+        long now = System.nanoTime();
+        double seconds = (now - previousTime) / 1_000_000_000.0;
+        if (seconds <= 0)
+            return;
+        receivedRate = (received.count() - previousReceived) / seconds;
+        deliveredRate = (delivered.count() - previousDelivered) / seconds;
+        previousReceived = received.count();
+        previousDelivered = delivered.count();
+        previousTime = now;
+    }
+
+    public Snapshot snapshot() {
+        return new Snapshot((long) received.count(), (long) delivered.count(), (long) duplicates.count(),
+                (long) failures.count(), (long) reconnects.count(), receivedRate, deliveredRate,
+                latency.count() == 0 ? 0 : latency.mean(TimeUnit.MILLISECONDS), checkpoint.get());
     }
 }
